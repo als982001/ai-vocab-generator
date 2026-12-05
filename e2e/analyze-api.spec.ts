@@ -434,7 +434,7 @@ for (const {
   code,
 } of UPSTREAM_ERROR_CASES) {
   test(`서버: ${name} → ${status} ${code}, 원문 메시지 노출 없음`, async () => {
-    stubFetch({
+    const { getGeminiCallCount } = stubFetch({
       respond: () => {
         return buildUpstreamErrorResponse({ status: upstreamStatus, message })
           .response;
@@ -442,6 +442,9 @@ for (const {
     });
 
     const { response } = await callHandler();
+
+    // 인증 장애도 500 INTERNAL_ERROR를 내므로, 인증을 통과해 Gemini까지 갔는지 확인한다
+    expect(getGeminiCallCount().count).toBe(1);
     const body = response.jsonBody as IHttpErrorBody;
 
     expect(response.statusCode).toBe(status);
@@ -671,9 +674,11 @@ test("서버: 무효 토큰(Auth 403) → 401, 로그에 토큰·원문 없음",
 
 // Auth에 물어볼 수 없는 경우는 로그인 문제로 오해하지 않게 500
 // 네트워크 끊김은 supabase-js가 fetch 예외를 직접 한 줄 더 찍는다 (원문이 지워진 "fetch failed"만 허용)
-for (const [name, respondAuth] of [
+// logStatus로 두 경로(Auth 5xx 응답 / fetch 예외)를 구분한다
+for (const [name, logStatus, respondAuth] of [
   [
     "Auth 503",
+    503,
     () => {
       return new Response(JSON.stringify({ msg: AUTH_SECRET }), {
         status: 503,
@@ -683,6 +688,7 @@ for (const [name, respondAuth] of [
   ],
   [
     "Auth 네트워크 끊김",
+    0,
     () => {
       throw new TypeError(`fetch failed ${AUTH_SECRET}`);
     },
@@ -702,7 +708,7 @@ for (const [name, respondAuth] of [
     expect(response.jsonBody).toEqual(INTERNAL_ERROR_BODY);
     expect(getGeminiCallCount().count).toBe(0);
     expect(loggedErrors).toContainEqual([
-      { status: expect.any(Number), code: "AUTH_UNAVAILABLE" },
+      { status: logStatus, code: "AUTH_UNAVAILABLE" },
     ]);
     expectNoSecretLeak({ response });
   });
