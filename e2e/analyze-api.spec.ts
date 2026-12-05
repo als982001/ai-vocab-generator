@@ -445,6 +445,7 @@ for (const {
 
     // 인증 장애도 500 INTERNAL_ERROR를 내므로, 인증을 통과해 Gemini까지 갔는지 확인한다
     expect(getGeminiCallCount().count).toBe(1);
+
     const body = response.jsonBody as IHttpErrorBody;
 
     expect(response.statusCode).toBe(status);
@@ -737,7 +738,9 @@ test("서버: Auth 네트워크 끊김 → 라이브러리 로그는 원문 없�
   await callHandler();
 
   expect(loggedErrors).toHaveLength(2);
-  expect(loggedErrors).toContainEqual([{ status: 0, code: "AUTH_UNAVAILABLE" }]);
+  expect(loggedErrors).toContainEqual([
+    { status: 0, code: "AUTH_UNAVAILABLE" },
+  ]);
 
   const libraryLog = loggedErrors.find(([arg]) => {
     return arg instanceof Error;
