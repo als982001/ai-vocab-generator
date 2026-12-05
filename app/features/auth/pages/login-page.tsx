@@ -35,9 +35,7 @@ export default function LoginPage() {
             <h1 className="text-3xl font-bold text-text-primary mb-2">
               Snap Voca
             </h1>
-            <p className="text-text-secondary text-sm">
-              AI 일본어 단어장 생성기
-            </p>
+            <p className="text-text-secondary text-sm">AI 단어장 생성기</p>
           </div>
 
           <button

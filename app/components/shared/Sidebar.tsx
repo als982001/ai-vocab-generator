@@ -213,7 +213,7 @@ export function Sidebar({
           </div>
           <button
             type="button"
-            onClick={signOut}
+            onClick={() => signOut()}
             className="text-text-secondary hover:text-text-primary transition-colors shrink-0"
             title="로그아웃"
           >
