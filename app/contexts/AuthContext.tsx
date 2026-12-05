@@ -3,11 +3,15 @@ import { createContext, useContext, useEffect, useState } from "react";
 import type { User } from "@supabase/supabase-js";
 import { supabase } from "~/services/supabase";
 
+// global: 서버 세션까지 종료 (로그아웃 버튼)
+// local: 이 브라우저 세션만 지움. 서버에 묻지 않아서 네트워크 오류로 로그인 상태에 갇히지 않는다
+type SignOutScope = "global" | "local";
+
 interface IAuthContext {
   user: User | null;
   isLoading: boolean;
   signInWithGoogle: () => Promise<void>;
-  signOut: () => Promise<void>;
+  signOut: (options?: { scope?: SignOutScope }) => Promise<void>;
 }
 
 const AuthContext = createContext<IAuthContext | null>(null);
@@ -48,8 +52,10 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     });
   };
 
-  const signOut = async () => {
-    const { error } = await supabase.auth.signOut();
+  const signOut = async ({
+    scope = "global",
+  }: { scope?: SignOutScope } = {}) => {
+    const { error } = await supabase.auth.signOut({ scope });
 
     if (error) console.error("Sign out failed:", error);
   };
