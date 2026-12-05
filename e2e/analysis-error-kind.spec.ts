@@ -1,10 +1,12 @@
 // 브라우저 없이 도는 순수 함수 테스트. 화면 fixture(mocks)가 필요 없어 support/test가 아닌 기본 test를 쓴다
 // 로컬 경로(브라우저 → Gemini)의 오류 분류가 서버 경로(api/analyze.js, analyze-api.spec.ts)와 같은 기준인지 고정한다
 import { expect, test } from "@playwright/test";
+import { AuthApiError, AuthRetryableFetchError } from "@supabase/supabase-js";
 
 import {
   getKindFromHttpErrorCode,
   getKindFromHttpStatus,
+  getKindFromSessionError,
   getKindFromUpstreamError,
 } from "../app/utils/analysisError";
 
@@ -48,14 +50,16 @@ for (const { name, status, message, kind } of UPSTREAM_CASES) {
   });
 }
 
-// 우리 서버·Vercel 응답 상태: 요청 내용 때문에 거부된 400·413·415·422만 client
+// 우리 서버·Vercel 응답 상태: 요청 내용 때문에 거부된 400·413·415·422만 client, 401은 로그인 문제라 auth
 // (플랫폼 413 = 배포 경로 4.5MB 요청 한도, docs/known-issues.md)
-test("HTTP 상태 분류: 400·413·415·422만 client", () => {
+test("HTTP 상태 분류: 400·413·415·422만 client, 401은 auth", () => {
   for (const status of [400, 413, 415, 422]) {
     expect(getKindFromHttpStatus({ status }).kind, `${status}`).toBe("client");
   }
 
-  for (const status of [401, 403, 404, 405, 429, 500, 502, 503]) {
+  expect(getKindFromHttpStatus({ status: 401 }).kind).toBe("auth");
+
+  for (const status of [403, 404, 405, 429, 500, 502, 503]) {
     expect(getKindFromHttpStatus({ status }).kind, `${status}`).toBe("server");
   }
 });
@@ -68,6 +72,7 @@ test("서버 오류 code 분류", () => {
   expect(getKindFromHttpErrorCode({ code: "UPSTREAM_BAD_REQUEST" }).kind).toBe(
     "client"
   );
+  expect(getKindFromHttpErrorCode({ code: "UNAUTHORIZED" }).kind).toBe("auth");
 
   for (const code of [
     "METHOD_NOT_ALLOWED",
@@ -81,4 +86,23 @@ test("서버 오류 code 분류", () => {
   for (const code of ["UNKNOWN_CODE", undefined, null, 400]) {
     expect(getKindFromHttpErrorCode({ code }).kind, String(code)).toBeNull();
   }
+});
+
+// 배포 경로에서 토큰을 꺼낼 때(getSession) 돌아온 오류: 네트워크 문제만 network, 나머지는 다시 로그인이 필요한 auth
+test("세션 조회 오류 분류: 재시도성 fetch 오류만 network, 나머지는 auth", () => {
+  expect(
+    getKindFromSessionError({
+      error: new AuthRetryableFetchError("fetch failed", 0),
+    }).kind
+  ).toBe("network");
+  expect(
+    getKindFromSessionError({
+      error: new AuthApiError(
+        "Invalid Refresh Token",
+        400,
+        "refresh_token_not_found"
+      ),
+    }).kind
+  ).toBe("auth");
+  expect(getKindFromSessionError({ error: new Error("x") }).kind).toBe("auth");
 });

@@ -1,13 +1,16 @@
 import { useEffect, useRef, useState } from "react";
 
 import { toast } from "sonner";
+import { useAuth } from "~/contexts/AuthContext";
 import { useSaveAnalysis } from "~/features/dashboard/hooks/useSaveAnalysis";
 import { getAnalysisErrorMessage } from "~/features/dashboard/utils/analysisErrorMessage";
 import { analyzeDocument } from "~/services/gemini";
 import type { IUploadedFile, IWord, Language } from "~/types";
+import { AnalysisError } from "~/utils/analysisError";
 
 export function useFileAnalysis({ language }: { language: Language }) {
   const { mutate: saveAnalysis } = useSaveAnalysis();
+  const { signOut } = useAuth();
 
   const [uploadedFile, setUploadedFile] = useState<IUploadedFile | null>(null);
   const [isAnalyzing, setIsAnalyzing] = useState(false);
@@ -121,6 +124,12 @@ export function useFileAnalysis({ language }: { language: Language }) {
       setIsAnalyzing(false);
 
       toast.error(getAnalysisErrorMessage({ error }).message);
+
+      // 서버에서 세션이 끊겼는데(401) 화면만 로그인 상태로 남지 않게 이 브라우저 세션을 지운다
+      // user가 null이 되면 ProtectedLayout이 로그인 화면으로 보낸다 (토스트는 root Toaster라 이동 후에도 보임)
+      if (error instanceof AnalysisError && error.kind === "auth") {
+        signOut({ scope: "local" });
+      }
     } finally {
       if (abortControllerRef.current === abortController) {
         abortControllerRef.current = null;

@@ -1,5 +1,6 @@
 // api/analyze.js
 import { ApiError, GoogleGenAI } from "@google/genai";
+import { createClient, isAuthRetryableFetchError } from "@supabase/supabase-js";
 
 import {
   ANALYSIS_STREAM_CONTENT_TYPE,
@@ -107,6 +108,98 @@ function getUpstreamHttpError({ error }) {
   return { ...UPSTREAM_ERROR };
 }
 
+const BEARER_TOKEN_PATTERN = /^Bearer\s+(\S+)$/i;
+
+/**
+ * 인증 실패 결과를 만든다
+ * @param httpStatus 클라이언트에 보낼 상태 (401 | 500)
+ * @param logCode 로그에 남길 고정 코드
+ * @param authStatus Supabase Auth가 돌려준 상태 (없으면 null)
+ * @return failure 인증 실패 정보
+ */
+function buildAuthFailure({ httpStatus, logCode, authStatus = null }) {
+  return { failure: { httpStatus, logCode, authStatus } };
+}
+
+/**
+ * 네트워크 예외의 원문을 지우고 고정 문구로 다시 던지는 fetch
+ * - supabase-js(auth-js)는 fetch 예외를 내부에서 console.error로 그대로 찍는다 (끌 수 없음)
+ * - 원문 대신 "fetch failed"만 남게 해서 인증 실패 로그에 상세 정보가 섞이지 않게 한다
+ * @param args fetch 인자 그대로
+ * @return response fetch 응답
+ */
+async function fetchWithoutErrorDetail(...args) {
+  try {
+    return await fetch(...args);
+  } catch {
+    throw new TypeError("fetch failed");
+  }
+}
+
+/**
+ * Authorization 헤더의 Supabase access token을 검증
+ * - 토큰 없음·형식 오류, 4xx(무효·만료 토큰)는 401
+ * - Supabase에 물어볼 수 없는 경우(env 누락, 네트워크 오류, 5xx, 예외)는 500 (로그인 문제로 오해하지 않게)
+ * - 클라이언트는 요청마다 만든다: 모듈 최상단에서 만들면 import 시점의 env·전역 fetch가 고정된다
+ * @param authorizationHeader 요청의 Authorization 헤더 값
+ * @return failure 통과면 null, 실패면 { httpStatus, logCode, authStatus }
+ */
+async function verifyAccessToken({ authorizationHeader }) {
+  const token =
+    typeof authorizationHeader === "string"
+      ? authorizationHeader.match(BEARER_TOKEN_PATTERN)?.[1]
+      : undefined;
+
+  if (!token) {
+    return buildAuthFailure({ httpStatus: 401, logCode: "AUTH_MISSING_TOKEN" });
+  }
+
+  // anon 키는 원래 공개값이라 VITE_ 변수를 서버에서 그대로 읽어도 된다
+  const supabaseUrl = process.env.VITE_SUPABASE_URL;
+  const supabaseAnonKey = process.env.VITE_SUPABASE_ANON_KEY;
+
+  if (!supabaseUrl || !supabaseAnonKey) {
+    return buildAuthFailure({ httpStatus: 500, logCode: "AUTH_UNAVAILABLE" });
+  }
+
+  try {
+    const supabase = createClient(supabaseUrl, supabaseAnonKey, {
+      auth: {
+        persistSession: false,
+        autoRefreshToken: false,
+        detectSessionInUrl: false,
+      },
+      global: { fetch: fetchWithoutErrorDetail },
+    });
+
+    const { data, error } = await supabase.auth.getUser(token);
+
+    if (error) {
+      const authStatus = typeof error.status === "number" ? error.status : null;
+      const isInvalidToken =
+        !isAuthRetryableFetchError(error) &&
+        authStatus !== null &&
+        authStatus >= 400 &&
+        authStatus < 500;
+
+      return buildAuthFailure({
+        httpStatus: isInvalidToken ? 401 : 500,
+        logCode: isInvalidToken ? "AUTH_INVALID_TOKEN" : "AUTH_UNAVAILABLE",
+        authStatus,
+      });
+    }
+
+    if (!data?.user) {
+      return buildAuthFailure({ httpStatus: 401, logCode: "AUTH_INVALID_TOKEN" });
+    }
+
+    return { failure: null };
+  } catch {
+    // 예외 원문도 남기지 않는다 (호출부가 고정 코드로 로그를 남김)
+    return buildAuthFailure({ httpStatus: 500, logCode: "AUTH_UNAVAILABLE" });
+  }
+}
+
 export default async function handler(request, response) {
   // CORS 설정 — 현재 모든 도메인 허용 상태
   // TODO: 보안을 위해 ALLOWED_ORIGIN 환경변수 기반으로 허용 도메인을 제한하는 것이 필요한지 확인 후 수정
@@ -120,6 +213,34 @@ export default async function handler(request, response) {
       code: "METHOD_NOT_ALLOWED",
       message: "Method Not Allowed",
     });
+    return;
+  }
+
+  // 로그인한 사용자만 Gemini 호출까지 보낸다
+  // 본문 검증보다 먼저 해서 비로그인 요청에는 검증 결과도 알려주지 않는다
+  const { failure } = await verifyAccessToken({
+    authorizationHeader: request.headers?.authorization,
+  });
+
+  if (failure) {
+    // console.error(error) 컨벤션의 의도적인 예외: 인증 실패는 상태와 고정 코드만 남긴다
+    // (Supabase 오류 원문·헤더에 토큰이나 사용자 정보가 섞일 수 있어서)
+    console.error({
+      status: failure.authStatus ?? failure.httpStatus,
+      code: failure.logCode,
+    });
+
+    if (failure.httpStatus === 401) {
+      sendHttpError({
+        response,
+        status: 401,
+        code: "UNAUTHORIZED",
+        message: "로그인이 필요합니다.",
+      });
+    } else {
+      sendHttpError({ response, ...INTERNAL_ERROR });
+    }
+
     return;
   }
 

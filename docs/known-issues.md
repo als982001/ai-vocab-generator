@@ -65,6 +65,15 @@ Vercel 배포(Preview 포함)에서 큰 파일을 올리면 `/api/analyze` 요�
 - 영향: 개발 환경 전용. 파일 제거 버튼으로 복구된다. 프로덕션 영향 없음.
 - 방안: cleanup에서 abort할 때 현재 요청이면 `isAnalyzing`도 정리하거나, unmount와 effect 재실행을 구분한다.
 
+## 네트워크가 끊긴 상태에서는 분석 중 자동 로그아웃이 실패할 수 있음
+
+- 기록일: 2026-12-05 (PR #52 리뷰)
+- 위치: `app/features/dashboard/hooks/useFileAnalysis.ts`의 `signOut({ scope: "local" })`, `app/contexts/AuthContext.tsx`
+- 증상: 분석에서 `auth` 오류를 받은 직후 Supabase Auth 요청까지 실패하면(네트워크 끊김, Auth 5xx) 로컬 세션이 지워지지 않는다. 화면은 로그인 상태로 남고 토스트만 반복된다.
+- 원인: supabase-js `signOut`은 scope와 상관없이 서버 `/logout`을 호출한다. 401/403/404는 무시하고 세션을 지우지만, 네트워크 오류는 세션을 지우지 않고 오류를 반환한다.
+- 영향: 낮음. 서버에서 폐기된 세션은 `/logout`이 401/403을 돌려줘 정상적으로 지워진다(Preview에서 확인). 연결이 돌아오면 다음 분석이나 사이드바 로그아웃 버튼으로 빠져나올 수 있다. 로그아웃 버튼도 서버 `/logout`을 호출하므로 연결이 끊긴 동안에는 같은 이유로 실패한다.
+- 방안(필요해지면): `signOut` 오류 시 로컬 세션 저장소를 직접 정리하는 대체 경로를 둔다.
+
 ## 스트리밍 중 접근성
 
 - 위치: `app/features/dashboard/components/ResultPanel.tsx`

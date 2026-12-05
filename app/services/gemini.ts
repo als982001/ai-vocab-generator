@@ -4,6 +4,7 @@ import {
   consumeAnalysisStream,
   readRemoteAnalysisEvents,
 } from "~/services/analysisStream";
+import { supabase } from "~/services/supabase";
 import type {
   AnalysisStreamEvent,
   IAnalyzeProgress,
@@ -14,6 +15,7 @@ import {
   AnalysisError,
   getKindFromHttpErrorCode,
   getKindFromHttpStatus,
+  getKindFromSessionError,
   getKindFromUpstreamError,
   isAbortError,
 } from "~/utils/analysisError";
@@ -158,7 +160,69 @@ async function readHttpErrorCode({
 }
 
 /**
+ * /api/analyze 인증에 쓸 Supabase access token을 조회 (만료됐으면 getSession이 갱신해서 돌려준다)
+ * - 조회 중 예외: 취소면 그대로, 그 외 server
+ * - 조회가 끝난 뒤 취소됐으면 요청을 보내지 않도록 abort 오류를 던짐 (getSession은 signal을 받지 않음)
+ * - 조회 오류: 재시도성 네트워크 오류면 network, 그 외 auth
+ * - 세션 없음: auth
+ * @param signal 요청 취소 신호
+ * @return accessToken Authorization 헤더에 실을 토큰 (로그에 남기지 않는다)
+ */
+async function getAccessToken({
+  signal,
+}: {
+  signal: AbortSignal;
+}): Promise<{ accessToken: string }> {
+  let sessionResult: Awaited<ReturnType<typeof supabase.auth.getSession>>;
+
+  try {
+    sessionResult = await supabase.auth.getSession();
+  } catch (error) {
+    if (isAbortError({ error, signal }).isAbort) throw error;
+
+    console.error(error);
+
+    throw new AnalysisError({
+      kind: "server",
+      message: "세션 조회 실패",
+      cause: error,
+    });
+  }
+
+  signal.throwIfAborted();
+
+  const {
+    data: { session },
+    error,
+  } = sessionResult;
+
+  if (error) {
+    console.error(error);
+
+    throw new AnalysisError({
+      kind: getKindFromSessionError({ error }).kind,
+      message: "세션 조회 실패",
+      cause: error,
+    });
+  }
+
+  if (!session) {
+    const analysisError = new AnalysisError({
+      kind: "auth",
+      message: "로그인 세션 없음",
+    });
+
+    console.error(analysisError);
+
+    throw analysisError;
+  }
+
+  return { accessToken: session.access_token };
+}
+
+/**
  * 배포 환경에서 /api/analyze를 호출해 NDJSON 스트림을 분석 스트림 이벤트로 내보냄
+ * - 토큰 조회 실패: getAccessToken 참고 (취소면 그대로, auth·network·server)
  * - fetch 실패: 취소면 그대로, 그 외 network
  * - HTTP 오류(스트림 시작 전): 본문 code로 분류, code가 없거나 모르는 값이면 상태 코드로 분류
  * - NDJSON이 아니거나 본문 없음: server
@@ -180,12 +244,17 @@ async function* streamAnalysisRemote({
   language: Language;
   signal: AbortSignal;
 }): AsyncGenerator<AnalysisStreamEvent, void, undefined> {
+  const { accessToken } = await getAccessToken({ signal });
+
   let response: Response;
 
   try {
     response = await fetch("/api/analyze", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${accessToken}`,
+      },
       body: JSON.stringify({ imageBase64, mimeType, language }),
       signal,
     });

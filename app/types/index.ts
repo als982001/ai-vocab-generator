@@ -39,12 +39,14 @@ export interface IWord {
 // - incomplete: 응답을 끝까지 받지 못함 (중단, STOP 아닌 종료)
 // - network: 요청 자체가 나가지 못함
 // - client: 파일·요청이 거부됨 (4xx, 429 제외)
+// - auth: 로그인 세션이 없거나 만료됨 (다시 로그인 필요)
 // - server: 그 외 서버·상류 오류
 export type AnalysisErrorKind =
   | "format"
   | "incomplete"
   | "network"
   | "client"
+  | "auth"
   | "server";
 
 // 스트리밍 중 지금까지 완성된 단어 (최종 결과 아님)

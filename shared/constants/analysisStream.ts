@@ -16,6 +16,7 @@ export const ANALYSIS_STREAM_ERROR_CODES = [
 // 스트림 시작 전 HTTP 오류 응답 본문의 code
 export const ANALYSIS_HTTP_ERROR_CODES = [
   "METHOD_NOT_ALLOWED",
+  "UNAUTHORIZED", // 로그인 토큰이 없거나 유효하지 않음
   "INVALID_REQUEST",
   "UPSTREAM_BAD_REQUEST",
   "RATE_LIMITED",
