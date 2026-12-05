@@ -7,6 +7,7 @@ const ERROR_MESSAGES: Record<AnalysisErrorKind, string> = {
   network: "네트워크 연결을 확인한 뒤 다시 시도해주세요.",
   client:
     "요청을 처리할 수 없습니다. 파일 형식과 크기를 확인한 뒤 다시 시도해주세요.",
+  auth: "로그인이 만료되었습니다. 다시 로그인해주세요.",
   server: "파일 분석에 실패했습니다. 다시 시도해주세요.",
 };
 

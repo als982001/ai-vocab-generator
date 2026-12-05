@@ -4,9 +4,12 @@
 import { expect, test } from "@playwright/test";
 import { EventEmitter } from "node:events";
 
+import { E2E_SUPABASE_URL } from "./support/env";
+
 interface IFakeRequest {
   method: string;
   body?: unknown;
+  headers?: Record<string, string>;
 }
 
 interface IHttpErrorBody {
@@ -188,25 +191,55 @@ function buildUpstreamErrorResponse({
 
 interface IStubbedFetch {
   getLastSignal: () => { signal: AbortSignal | null };
+  getGeminiCallCount: () => { count: number };
+}
+
+// 테스트 요청에 기본으로 붙는 토큰. 어떤 로그에도 실리면 안 된다
+const VALID_TOKEN = "e2e-valid-token";
+
+const AUTH_USER_PATH = "/auth/v1/user";
+
+/**
+ * Supabase Auth getUser 성공 응답 (로그인한 사용자)
+ * @return response 사용자 JSON 응답
+ */
+function buildAuthUserResponse(): { response: Response } {
+  return {
+    response: new Response(
+      JSON.stringify({ id: "e2e-user", aud: "authenticated" }),
+      { status: 200, headers: { "content-type": "application/json" } }
+    ),
+  };
 }
 
 /**
- * 전역 fetch를 Gemini 요청만 받는 stub으로 바꾼다 (afterEach에서 원복).
- * @param respond 요청 signal을 받아 응답을 만드는 함수
- * @return getLastSignal 마지막 요청에 쓰인 AbortSignal
+ * 전역 fetch를 Supabase Auth(getUser)와 Gemini 요청만 받는 stub으로 바꾼다 (afterEach에서 원복).
+ * @param respond Gemini 요청 signal을 받아 응답을 만드는 함수
+ * @param respondAuth getUser 요청 응답을 만드는 함수 (기본: 로그인한 사용자)
+ * @return getLastSignal 마지막 Gemini 요청에 쓰인 AbortSignal, getGeminiCallCount Gemini 호출 횟수
  */
 function stubFetch({
   respond,
+  respondAuth = () => {
+    return buildAuthUserResponse().response;
+  },
 }: {
   respond: ({ signal }: { signal: AbortSignal | null }) => Response;
+  respondAuth?: () => Response;
 }): IStubbedFetch {
   let lastSignal: AbortSignal | null = null;
+  let geminiCallCount = 0;
 
   globalThis.fetch = async (input, init) => {
     const url = input instanceof Request ? input.url : String(input);
 
+    if (url.startsWith(`${E2E_SUPABASE_URL}${AUTH_USER_PATH}`)) {
+      return respondAuth();
+    }
+
     expect(url).toContain(":streamGenerateContent");
 
+    geminiCallCount += 1;
     lastSignal = init?.signal ?? null;
 
     return respond({ signal: lastSignal });
@@ -216,6 +249,9 @@ function stubFetch({
     getLastSignal: () => {
       return { signal: lastSignal };
     },
+    getGeminiCallCount: () => {
+      return { count: geminiCallCount };
+    },
   };
 }
 
@@ -223,16 +259,19 @@ function stubFetch({
  * 핸들러를 호출하고 끝날 때까지 기다린다.
  * @param body 요청 본문
  * @param method HTTP 메서드
+ * @param headers 요청 헤더 (기본: 유효한 Bearer 토큰)
  * @param whileRunning 핸들러가 도는 동안 응답 객체로 할 일 (연결 끊기 등)
  * @return response 핸들러가 채운 가짜 응답
  */
 async function callHandler({
   body = VALID_BODY,
   method = "POST",
+  headers = { authorization: `Bearer ${VALID_TOKEN}` },
   whileRunning,
 }: {
   body?: unknown;
   method?: string;
+  headers?: Record<string, string>;
   whileRunning?: ({ response }: { response: FakeResponse }) => Promise<void>;
 } = {}): Promise<{ response: FakeResponse }> {
   const { default: handler } = (await import(HANDLER_URL)) as {
@@ -240,7 +279,7 @@ async function callHandler({
   };
 
   const response = new FakeResponse();
-  const handlerPromise = handler({ method, body }, response);
+  const handlerPromise = handler({ method, body, headers }, response);
 
   if (whileRunning) await whileRunning({ response });
 
@@ -250,25 +289,51 @@ async function callHandler({
 }
 
 const originalFetch = globalThis.fetch;
-const originalApiKey = process.env.GEMINI_API_KEY;
 const originalConsoleError = console.error;
 
-test.beforeEach(() => {
-  process.env.GEMINI_API_KEY = "e2e-dummy-gemini-key";
+// 테스트마다 바꿨다가 원래 값으로 되돌리는 서버 env
+const STUBBED_ENV = {
+  GEMINI_API_KEY: "e2e-dummy-gemini-key",
+  VITE_SUPABASE_URL: E2E_SUPABASE_URL,
+  VITE_SUPABASE_ANON_KEY: "e2e-dummy-anon-key",
+};
 
-  // 핸들러의 console.error(error)가 테스트 출력을 덮지 않게 잠시 끈다
-  console.error = () => {};
+const originalEnv = Object.fromEntries(
+  Object.keys(STUBBED_ENV).map((name) => {
+    return [name, process.env[name]];
+  })
+);
+
+// 핸들러가 console.error로 남긴 인자 (테스트 출력을 덮지 않게 화면에는 찍지 않는다)
+let loggedErrors: unknown[][] = [];
+
+test.beforeEach(() => {
+  Object.assign(process.env, STUBBED_ENV);
+
+  loggedErrors = [];
+  console.error = (...args: unknown[]) => {
+    loggedErrors.push(args);
+  };
+
+  // 기본: 인증은 통과, Gemini는 호출되면 안 됨 (Gemini를 쓰는 테스트는 stubFetch로 덮어쓴다)
+  stubFetch({
+    respond: () => {
+      throw new Error("이 테스트에서는 Gemini를 호출하면 안 된다");
+    },
+  });
 });
 
 test.afterEach(() => {
   globalThis.fetch = originalFetch;
   console.error = originalConsoleError;
 
-  if (originalApiKey === undefined) {
-    delete process.env.GEMINI_API_KEY;
-  } else {
-    process.env.GEMINI_API_KEY = originalApiKey;
-  }
+  Object.entries(originalEnv).forEach(([name, value]) => {
+    if (value === undefined) {
+      delete process.env[name];
+    } else {
+      process.env[name] = value;
+    }
+  });
 });
 
 test("서버: 성공 → text 줄들 + done STOP, NDJSON 헤더", async () => {
@@ -520,4 +585,158 @@ test("서버: 405와 400 본문에 code가 붙는다", async () => {
     error: "지원하지 않는 파일 형식입니다.",
     code: "INVALID_REQUEST",
   });
+});
+
+const UNAUTHORIZED_BODY = {
+  error: "로그인이 필요합니다.",
+  code: "UNAUTHORIZED",
+};
+
+const INTERNAL_ERROR_BODY = {
+  error: "서버 오류가 발생했습니다.",
+  code: "INTERNAL_ERROR",
+};
+
+// Supabase Auth 오류 원문. 어떤 로그·응답에도 실리면 안 된다
+const AUTH_SECRET = "auth-secret-detail";
+
+/**
+ * 핸들러 로그와 응답 어디에도 토큰·Auth 원문이 없는지 확인한다.
+ * @param response 핸들러가 채운 가짜 응답
+ */
+function expectNoSecretLeak({ response }: { response: FakeResponse }) {
+  // Error는 JSON.stringify하면 {}가 되어 메시지가 빠지므로 이름·메시지·cause를 직접 펼친다
+  const logged = loggedErrors
+    .flat()
+    .map((arg) => {
+      if (arg instanceof Error) {
+        return `${arg.name}: ${arg.message} ${String(arg.cause ?? "")}`;
+      }
+
+      return JSON.stringify(arg);
+    })
+    .join("\n");
+
+  expect(logged).not.toContain(VALID_TOKEN);
+  expect(logged).not.toContain(AUTH_SECRET);
+  expect(response.getText().text).not.toContain(VALID_TOKEN);
+  expect(response.getText().text).not.toContain(AUTH_SECRET);
+}
+
+for (const [name, headers] of [
+  ["헤더 없음", {}],
+  ["Bearer 형식 아님", { authorization: VALID_TOKEN }],
+  ["빈 Bearer", { authorization: "Bearer " }],
+] as const) {
+  test(`서버: Authorization ${name} → 401 UNAUTHORIZED, Gemini 미호출, 고정 로그`, async () => {
+    const { getGeminiCallCount } = stubFetch({
+      respond: () => {
+        throw new Error("Gemini를 호출하면 안 된다");
+      },
+    });
+
+    const { response } = await callHandler({ headers });
+
+    expect(response.statusCode).toBe(401);
+    expect(response.jsonBody).toEqual(UNAUTHORIZED_BODY);
+    expect(getGeminiCallCount().count).toBe(0);
+    expect(loggedErrors).toEqual([
+      [{ status: 401, code: "AUTH_MISSING_TOKEN" }],
+    ]);
+    expectNoSecretLeak({ response });
+  });
+}
+
+test("서버: 무효 토큰(Auth 403) → 401, 로그에 토큰·원문 없음", async () => {
+  const { getGeminiCallCount } = stubFetch({
+    respond: () => {
+      throw new Error("Gemini를 호출하면 안 된다");
+    },
+    respondAuth: () => {
+      return new Response(
+        JSON.stringify({ code: 403, error_code: "bad_jwt", msg: AUTH_SECRET }),
+        { status: 403, headers: { "content-type": "application/json" } }
+      );
+    },
+  });
+
+  const { response } = await callHandler();
+
+  expect(response.statusCode).toBe(401);
+  expect(response.jsonBody).toEqual(UNAUTHORIZED_BODY);
+  expect(getGeminiCallCount().count).toBe(0);
+  expect(loggedErrors).toEqual([[{ status: 403, code: "AUTH_INVALID_TOKEN" }]]);
+  expectNoSecretLeak({ response });
+});
+
+// Auth에 물어볼 수 없는 경우는 로그인 문제로 오해하지 않게 500
+// 네트워크 끊김은 supabase-js가 fetch 예외를 직접 한 줄 더 찍는다 (원문이 지워진 "fetch failed"만 허용)
+for (const [name, respondAuth] of [
+  [
+    "Auth 503",
+    () => {
+      return new Response(JSON.stringify({ msg: AUTH_SECRET }), {
+        status: 503,
+        headers: { "content-type": "application/json" },
+      });
+    },
+  ],
+  [
+    "Auth 네트워크 끊김",
+    () => {
+      throw new TypeError(`fetch failed ${AUTH_SECRET}`);
+    },
+  ],
+] as const) {
+  test(`서버: ${name} → 500 INTERNAL_ERROR, 로그 AUTH_UNAVAILABLE, Gemini 미호출`, async () => {
+    const { getGeminiCallCount } = stubFetch({
+      respond: () => {
+        throw new Error("Gemini를 호출하면 안 된다");
+      },
+      respondAuth,
+    });
+
+    const { response } = await callHandler();
+
+    expect(response.statusCode).toBe(500);
+    expect(response.jsonBody).toEqual(INTERNAL_ERROR_BODY);
+    expect(getGeminiCallCount().count).toBe(0);
+    expect(loggedErrors).toContainEqual([
+      { status: expect.any(Number), code: "AUTH_UNAVAILABLE" },
+    ]);
+    expectNoSecretLeak({ response });
+  });
+}
+
+test("서버: Supabase env 누락 → 500 INTERNAL_ERROR, 로그 AUTH_UNAVAILABLE", async () => {
+  delete process.env.VITE_SUPABASE_URL;
+
+  const { response } = await callHandler();
+
+  expect(response.statusCode).toBe(500);
+  expect(response.jsonBody).toEqual(INTERNAL_ERROR_BODY);
+  expect(loggedErrors).toEqual([[{ status: 500, code: "AUTH_UNAVAILABLE" }]]);
+});
+
+test("서버: Auth 네트워크 끊김 → 라이브러리 로그는 원문 없는 fetch failed 한 줄뿐", async () => {
+  stubFetch({
+    respond: () => {
+      throw new Error("Gemini를 호출하면 안 된다");
+    },
+    respondAuth: () => {
+      throw new TypeError(`fetch failed ${AUTH_SECRET}`);
+    },
+  });
+
+  await callHandler();
+
+  expect(loggedErrors).toHaveLength(2);
+  expect(loggedErrors).toContainEqual([{ status: 0, code: "AUTH_UNAVAILABLE" }]);
+
+  const libraryLog = loggedErrors.find(([arg]) => {
+    return arg instanceof Error;
+  });
+
+  expect(libraryLog?.[0]).toBeInstanceOf(TypeError);
+  expect((libraryLog?.[0] as TypeError).message).toBe("fetch failed");
 });

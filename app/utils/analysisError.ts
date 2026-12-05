@@ -1,3 +1,5 @@
+import { isAuthRetryableFetchError } from "@supabase/supabase-js";
+
 import {
   ANALYSIS_HTTP_ERROR_CODES,
   UPSTREAM_API_KEY_ERROR_MARKERS,
@@ -49,8 +51,11 @@ export function getKindFromStreamErrorCode({
 }
 
 // 요청 내용(파일 형식·크기·본문) 때문에 거부됐다고 볼 수 있는 상태 코드만 client
-// 401/403/404 같은 설정·권한 오류와 429·5xx는 사용자가 파일을 바꿔도 해결되지 않아 server
+// 401은 로그인 토큰 문제라 auth (/api/analyze 인증 검사)
+// 403/404 같은 설정·권한 오류와 429·5xx는 사용자가 파일을 바꿔도 해결되지 않아 server
 const CLIENT_HTTP_STATUSES = [400, 413, 415, 422];
+
+const AUTH_HTTP_STATUS = 401;
 
 // 서버(/api/analyze)가 붙인 code 중 요청 내용 때문에 거부된 경우
 const CLIENT_HTTP_ERROR_CODES: AnalysisHttpErrorCode[] = [
@@ -61,11 +66,13 @@ const CLIENT_HTTP_ERROR_CODES: AnalysisHttpErrorCode[] = [
 /**
  * HTTP 상태 코드를 실패 원인으로 바꿈
  * @param status HTTP 상태 코드
- * @return kind 400·413·415·422는 client, 그 외(401/403/404/429/5xx 등)는 server
+ * @return kind 400·413·415·422는 client, 401은 auth, 그 외(403/404/429/5xx 등)는 server
  */
 export function getKindFromHttpStatus({ status }: { status: number }): {
   kind: AnalysisErrorKind;
 } {
+  if (status === AUTH_HTTP_STATUS) return { kind: "auth" };
+
   return {
     kind: CLIENT_HTTP_STATUSES.includes(status) ? "client" : "server",
   };
@@ -74,7 +81,7 @@ export function getKindFromHttpStatus({ status }: { status: number }): {
 /**
  * /api/analyze 오류 응답 본문의 code를 실패 원인으로 바꿈
  * @param code 오류 응답 본문의 code 값 (알 수 없는 값이면 판단하지 않음)
- * @return kind 요청 거부 code면 client, 그 외 알려진 code면 server, 알 수 없으면 null
+ * @return kind 요청 거부 code면 client, UNAUTHORIZED면 auth, 그 외 알려진 code면 server, 알 수 없으면 null
  */
 export function getKindFromHttpErrorCode({ code }: { code: unknown }): {
   kind: AnalysisErrorKind | null;
@@ -85,9 +92,22 @@ export function getKindFromHttpErrorCode({ code }: { code: unknown }): {
 
   if (!knownCode) return { kind: null };
 
+  if (knownCode === "UNAUTHORIZED") return { kind: "auth" };
+
   return {
     kind: CLIENT_HTTP_ERROR_CODES.includes(knownCode) ? "client" : "server",
   };
+}
+
+/**
+ * 토큰 조회(supabase.auth.getSession)가 돌려준 오류를 실패 원인으로 바꿈
+ * @param error getSession 결과의 error
+ * @return kind 재시도성 네트워크 오류면 network, 그 외(refresh token 만료·무효 등)는 auth
+ */
+export function getKindFromSessionError({ error }: { error: unknown }): {
+  kind: AnalysisErrorKind;
+} {
+  return { kind: isAuthRetryableFetchError(error) ? "network" : "auth" };
 }
 
 /**
